@@ -48,6 +48,10 @@ rage-texture export-all pool.ttpf exports --allow-fitted
 rage-texture bench-export pool.ttpf 0 7 --no-cache
 ```
 
+For `export`, `mip-hash` and `bench-export`, pass a decimal catalog index or a
+hexadecimal asset key prefixed with `0x`. Rust callers can use
+`store.texture_by_key(key)?`. A duplicate key requires selection by index.
+
 Use the executable's full path or add its directory to PATH. Run `--help` for
 all commands. Sources are read-only inputs. Export commands preserve existing
 files; batch export supports byte-verified resumption.

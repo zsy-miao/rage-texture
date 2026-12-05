@@ -40,6 +40,38 @@ fn texture_exports_resume_only_identical_output() {
         .unwrap();
     assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
     assert_eq!(&fs::read(&png).unwrap()[..8], b"\x89PNG\r\n\x1a\n");
+    let keyed = dir.path().join("by-key.png");
+    let export_key = |key: &str| {
+        Command::new(exe)
+            .arg("export")
+            .arg(&source)
+            .arg(key)
+            .arg(&keyed)
+            .output()
+            .unwrap()
+    };
+    assert!(export_key("0X7b").status.success());
+    assert_eq!(fs::read(&keyed).unwrap(), fs::read(&png).unwrap());
+    fs::remove_file(&keyed).unwrap();
+    for (key, message) in [
+        ("0x0", "not found"),
+        ("0x", "hexadecimal"),
+        ("0x10000000000000000", "hexadecimal"),
+    ] {
+        let result = export_key(key);
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains(message));
+        assert!(!keyed.exists());
+    }
+    let mut duplicate = bytes.clone();
+    duplicate[264..268].copy_from_slice(&2u32.to_le_bytes());
+    duplicate[268..272].copy_from_slice(&48u32.to_le_bytes());
+    duplicate.copy_within(272..288, 288);
+    duplicate[304..312].copy_from_slice(&123u64.to_le_bytes());
+    duplicate[312..320].copy_from_slice(&123u64.to_le_bytes());
+    fs::write(&source, duplicate).unwrap();
+    assert!(String::from_utf8_lossy(&export_key("0x7b").stderr).contains("ambiguous"));
+    fs::write(&source, &bytes).unwrap();
     let output = dir.path().join("output");
     let batch = || {
         Command::new(exe)

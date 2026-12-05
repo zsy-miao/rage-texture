@@ -23,16 +23,35 @@ struct Run {
 const USAGE: &str = "usage: rage-texture COMMAND ...
   inspect STORE
   list STORE
-  export STORE INDEX OUTPUT.dds|OUTPUT.png [--allow-fitted] [--no-cache] [--mip N --slice N | --mips COUNT]
+  export STORE INDEX|0xKEY OUTPUT.dds|OUTPUT.png [--allow-fitted] [--no-cache] [--mip N --slice N | --mips COUNT]
   export-all STORE DIRECTORY [--allow-fitted] [--no-cache]
   read-range STORE OFFSET LENGTH OUTPUT
   range-hash STORE OFFSET LENGTH [--allow-fitted]
-  mip-hash STORE INDEX MIP SLICE [--allow-fitted]
-  bench-export STORE INDEX TRIALS [--no-cache]
+  mip-hash STORE INDEX|0xKEY MIP SLICE [--allow-fitted]
+  bench-export STORE INDEX|0xKEY TRIALS [--no-cache]
   run STORE PLAN.json
 DDS exports include all mips/slices; --mip/--slice select PNG previews only.
 History-aware options: --confirmed | --allow-provisional, with optional --history FILE_OR_DIRECTORY.
 These options are separate from the legacy --allow-fitted decoder path.";
+
+fn select_texture(
+    store: &mut Store,
+    selector: &std::ffi::OsStr,
+) -> Result<rage_texture::catalog::Texture, Box<dyn Error>> {
+    let text = selector.to_str().ok_or("invalid texture selector")?;
+    if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+        if hex.is_empty() || hex.len() > 16 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("expected 1 to 16 hexadecimal digits after 0x".into());
+        }
+        return Ok(store.texture_by_key(u64::from_str_radix(hex, 16)?)?);
+    }
+    let index: usize = text.parse()?;
+    store
+        .textures()?
+        .into_iter()
+        .nth(index)
+        .ok_or_else(|| "texture index out of range".into())
+}
 
 #[derive(Default)]
 struct DecoderOptions {
@@ -134,7 +153,6 @@ fn run() -> Result<(), Box<dyn Error>> {
             );
         }
         Some("mip-hash") if args.len() == 6 || (args.len() == 7 && args[6] == "--allow-fitted") => {
-            let index: usize = args[3].to_str().ok_or("invalid index")?.parse()?;
             let mip: u32 = args[4].to_str().ok_or("invalid mip")?.parse()?;
             let slice: u32 = args[5].to_str().ok_or("invalid slice")?.parse()?;
             let mut store = decoder.open(
@@ -146,8 +164,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                     DecodePolicy::LosslessOnly
                 },
             )?;
-            let ts = store.textures()?;
-            let t = ts.get(index).ok_or("index out of range")?;
+            let t = &select_texture(&mut store, &args[3])?;
             let time = Instant::now();
             let (linear, q) = store.texture_mip(t, mip, slice)?;
             let rgba = rage_texture::preview::rgba8(
@@ -163,7 +180,6 @@ fn run() -> Result<(), Box<dyn Error>> {
             );
         }
         Some("bench-export") if args.len() == 5 || (args.len() == 6 && args[5] == "--no-cache") => {
-            let index: usize = args[3].to_str().ok_or("invalid texture index")?.parse()?;
             let trials: usize = args[4].to_str().ok_or("invalid trials")?.parse()?;
             if !(1..=31).contains(&trials) {
                 return Err("trials must be 1..31".into());
@@ -173,8 +189,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 if args.len() == 6 { 0 } else { 64 * 1024 * 1024 },
                 DecodePolicy::LosslessOnly,
             )?;
-            let catalog = store.textures()?;
-            let texture = catalog.get(index).ok_or("texture index out of bounds")?;
+            let texture = &select_texture(&mut store, &args[3])?;
             let mut elapsed = Vec::new();
             let mut sha256 = Vec::new();
             let mut bytes = 0usize;
@@ -204,7 +219,6 @@ fn run() -> Result<(), Box<dyn Error>> {
             println!("{}", serde_json::to_string(&store.textures()?)?);
         }
         Some("export") if args.len() >= 5 => {
-            let index: usize = args[3].to_str().ok_or("invalid index")?.parse()?;
             let mut mip = 0u32;
             let mut slice = 0u32;
             let mut fitted = false;
@@ -253,8 +267,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                     DecodePolicy::LosslessOnly
                 },
             )?;
-            let textures = store.textures()?;
-            let texture = textures.get(index).ok_or("texture index out of range")?;
+            let texture = &select_texture(&mut store, &args[3])?;
             let output = std::path::Path::new(&args[4]);
             let (bytes, quality) = match output
                 .extension()

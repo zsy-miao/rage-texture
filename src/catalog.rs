@@ -39,6 +39,28 @@ impl Texture {
     }
 }
 impl Store {
+    /// Find the unique catalog entry with this asset key in the current store.
+    /// Missing keys return `NotFound`; ambiguous keys return `InvalidData`.
+    pub fn texture_by_key(&mut self, key: u64) -> io::Result<Texture> {
+        let mut matches = self
+            .textures()?
+            .into_iter()
+            .filter(|t| t.asset_key == Some(key));
+        let texture = matches.next().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("asset key 0x{key:016x} not found"),
+            )
+        })?;
+        if matches.next().is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("ambiguous asset key 0x{key:016x}; select by index"),
+            ));
+        }
+        Ok(texture)
+    }
+
     pub fn textures(&mut self) -> io::Result<Vec<Texture>> {
         self.validate_source()?;
         let count = self.chunks.len() + 2;
