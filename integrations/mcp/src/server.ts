@@ -20,17 +20,45 @@ const locator = z.object({
   offset,
   sha256: z.string().regex(/^[a-f0-9]{64}$/),
 });
-let busy = false;
+const workerLimit = 3;
+let activeWorkers = 0;
+const waiting: Array<() => void> = [];
+
+async function acquireWorker(signal: AbortSignal) {
+  signal.throwIfAborted();
+  if (activeWorkers < workerLimit) {
+    activeWorkers++;
+    return;
+  }
+  await new Promise<void>((resolve, reject) => {
+    const start = () => {
+      signal.removeEventListener("abort", cancel);
+      resolve();
+    };
+    const cancel = () => {
+      waiting.splice(waiting.indexOf(start), 1);
+      reject(signal.reason);
+    };
+    waiting.push(start);
+    signal.addEventListener("abort", cancel, { once: true });
+  });
+}
+
+function releaseWorker() {
+  const next = waiting.shift();
+  if (next) next();
+  else activeWorkers--;
+}
 
 function tool(name: string, description: string, inputSchema: z.ZodRawShape) {
   server.registerTool(name, { description, inputSchema, annotations: { readOnlyHint: true } },
-    async (args) => {
-      if (busy) return { isError: true, content: [{ type: "text", text: "Another investigation call is running. Retry shortly." }] };
-      busy = true;
+    async (args, { signal }) => {
+      await acquireWorker(signal);
       try {
+        signal.throwIfAborted();
         const { stdout } = await run(process.env.RAGE_RESEARCH_PYTHON ?? "python",
           ["-I", worker, config, name, JSON.stringify(args)],
-          { timeout: 90_000, maxBuffer: 2 * 1024 * 1024, windowsHide: true });
+          { signal, timeout: 90_000, maxBuffer: 2 * 1024 * 1024, windowsHide: true });
         const result = JSON.parse(stdout);
         if (name === "inspect_texture" || name === "inspect_game_texture") {
           const { previewBase64, ...metadata } = result;
@@ -41,10 +69,11 @@ function tool(name: string, description: string, inputSchema: z.ZodRawShape) {
         }
         return { structuredContent: result, content: [{ type: "text", text: stdout }] };
       } catch (error) {
+        signal.throwIfAborted();
         const stderr = (error as { stderr?: string }).stderr?.trim();
         return { isError: true, content: [{ type: "text", text: stderr?.slice(0, 500) || "Research worker failed or timed out." }] };
       } finally {
-        busy = false;
+        releaseWorker();
       }
     });
 }
@@ -60,6 +89,17 @@ tool("search_evidence", "Search a bounded data window for literal ASCII and UTF-
 });
 tool("inspect_stream", "Replay a zlib lead at its archive offset and verify its decoded payload digest before returning context.", {
   locator, terms: z.array(term).min(1).max(8),
+});
+tool("find_archive_refs", "Search indexed RPF9 payloads for exact little-endian hashes. Accepts 32-bit and 64-bit hashes and ASCII labels converted to lowercase 32-bit JOAAT values. Supply up to 16 distinct values. Returns entry IDs, decoded offsets, digests and coverage. Resume with nextAfter and snapshot. Byte matches need field-level verification.", {
+  source,
+  archive: path.regex(/^[a-z0-9_.\/-]+\.rpf$/i),
+  hashes: z.array(z.string().regex(/^(?:0x)?(?:[0-9a-f]{8}|[0-9a-f]{16})$/i)).min(1).max(16).optional(),
+  labels: z.array(z.string().min(1).max(160).regex(/^[a-z0-9_.\/:-]+$/i)).min(1).max(16).optional(),
+  extensions: z.array(z.string().regex(/^[a-z0-9]{1,12}$/)).min(1).max(12).optional(),
+  alignment: z.union([z.literal(1), z.literal(2), z.literal(4), z.literal(8)]).optional(),
+  limit: z.number().int().min(1).max(100).optional(),
+  after: offset.optional(),
+  snapshot: z.string().regex(/^[0-9a-f]{64}$/).optional(),
 });
 tool("compare_evidence", "Compare an RPF9 stream with another verified stream or an already extracted loose file, such as a GTA V resource in a separate source. Different bytes allow for re-encoding. Equal bytes establish content identity only.", {
   left: locator, right: z.union([locator.strict(), z.object({ source, path }).strict()]),
@@ -87,6 +127,23 @@ tool("used_by", "Find the materials and indexed models using a 64-bit texture ha
   modelOffset: offset.optional(),
   modelLimit: z.number().int().min(1).max(10).optional(),
   indexSha256: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+});
+tool("find_placements", "Query a configured SixNG placement index by model name (exact, prefix or substring), archetype hash, map locator, or horizontal world-space radius. Each hit carries the original map and model IDs. A radius also matches interior entities through each placed interior instance, reporting worldPosition and the interiorInstance; set near.interiors false for world maps only. Pass nextAfter as after with the same snapshot and filters to continue.", {
+  source,
+  name: z.string().min(1).max(160).optional(),
+  prefix: z.boolean().optional(),
+  contains: z.boolean().optional(),
+  archetypeHash: z.string().regex(/^(?:0x)?[0-9a-f]{8}$/i).optional(),
+  mapId: z.string().regex(/^[a-z0-9_.\/-]+\.rpf@[0-9a-f]+$/i).max(256).optional(),
+  near: z.object({ x: z.number().finite(), y: z.number().finite(), radius: z.number().positive().max(2500),
+    interiors: z.boolean().optional() }).optional(),
+  limit: z.number().int().min(1).max(100).optional(),
+  after: offset.optional(),
+  snapshot: z.string().regex(/^[0-9a-f]{32}$/).optional(),
+});
+
+tool("search_world_text", "Search OCR text read from texture art (plaques, posters, noticeboards, decals): text that game text tables do not contain. Matches any term, case-insensitive. Each hit gives the TTPF store path, texture hash and catalog index for inspect_game_texture, the OCR mip and matched word boxes in that mip's pixels. OCR can misread; verify against the texture. Coverage reports how many textures the index has scanned. Resume with nextAfter.", {
+  source, terms: z.array(term).min(1).max(8), limit: z.number().int().min(1).max(50).optional(), after: offset.optional(),
 });
 
 server.registerPrompt("investigate_ufo", {

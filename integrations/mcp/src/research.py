@@ -6,6 +6,7 @@ import mmap
 import os
 from pathlib import Path
 import re
+import sqlite3
 import sys
 from typing import NamedTuple
 import zlib
@@ -25,6 +26,9 @@ class Source(NamedTuple):
     game: str
     root: Path
     texture_users: Path | None
+    placements: Path | None
+    archive_indexes: Path | None
+    world_text: Path | None = None
 
 
 def sources(config):
@@ -48,7 +52,12 @@ def sources(config):
         texture_users = entry.get("textureUsersIndex")
         if texture_users is not None:
             texture_users = (config.parent / texture_users).absolute()
-        result[key] = Source(game, root, texture_users)
+        placements = entry.get("placementsIndex")
+        archive_indexes = entry.get("archiveIndexDirectory")
+        world_text = entry.get("worldTextIndex")
+        result[key] = Source(game, root, texture_users, (config.parent / placements).absolute() if placements else None,
+                             (config.parent / archive_indexes).absolute() if archive_indexes else None,
+                             (config.parent / world_text).absolute() if world_text else None)
     return result
 
 
@@ -390,8 +399,25 @@ def material_details(file, material_count, selected, counts, target, model_offse
 
 def dispatch(index, operation, args):
     if operation == "list_sources":
-        return {"sources": [{"id": key, "game": value.game, "textureUsersConfigured": value.texture_users is not None}
+        return {"sources": [{"id": key, "game": value.game, "textureUsersConfigured": value.texture_users is not None,
+                             "placementsConfigured": value.placements is not None,
+                             "archiveIndexConfigured": value.archive_indexes is not None,
+                             "worldTextConfigured": value.world_text is not None}
                             for key, value in index.items()]}
+    if operation == "search_world_text":
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from world_text import search
+        source = index[args["source"]]
+        return search(source.root, source.world_text, args, confined_file)
+    if operation == "find_archive_refs":
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from archive_refs import search
+        return search(index[args["source"]], args, confined_file, check_stamp)
+    if operation == "find_placements":
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from placements import search
+        source = index[args["source"]]
+        return search(source.root, source.placements, args, confined_file)
     if operation in {"inspect_texture", "find_texture", "inspect_game_texture"}:
         # Isolated Python omits the script directory from its module search path.
         sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -474,6 +500,6 @@ if __name__ == "__main__":
     try:
         config, operation, args = sys.argv[1:]
         print(json.dumps(dispatch(sources(Path(config).resolve()), operation, json.loads(args))))
-    except (ValueError, KeyError, OSError, EOFError, zlib.error) as error:
+    except (ValueError, KeyError, OSError, EOFError, sqlite3.Error, zlib.error) as error:
         message = (error.strerror or str(error)) if isinstance(error, OSError) else str(error)
         sys.exit(message or "Could not read the configured source.")

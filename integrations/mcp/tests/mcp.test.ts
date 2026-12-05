@@ -1,5 +1,5 @@
 import { afterAll, expect, test } from "bun:test";
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { deflateSync, gzipSync } from "node:zlib";
@@ -13,6 +13,9 @@ await mkdir(vi);
 await mkdir(v);
 const config = join(scratch, "fixtures.json");
 const textureIndex = join(scratch, "texture_users.jsonl.gz");
+const placementIndex = join(scratch, "placements.sqlite");
+const mapExport = join(scratch, "placements");
+const placementArchive = join(vi, "levels.rpf");
 const target = "ffffffffffffffa1";
 const related = "00000000000000b2";
 function writeIndex(rows: object[]) {
@@ -30,9 +33,53 @@ const models = [
 ];
 const indexRows = [{ texture_users: 1, materials: 3, models: 3 }, ...materials, ...models];
 await writeIndex(indexRows);
+await mkdir(mapExport);
+await writeFile(placementArchive, "synthetic placement source");
+const maps = ["world", "interior"].map((space, i) => ({
+  id: "levels.rpf@" + (i + 16).toString(16),
+  space, name_hash: "12345678", parent_hash: "00000000", entities: i ? 1 : 3,
+}));
+await writeFile(join(mapExport, "index.jsonl"), maps.map(row => JSON.stringify(row)).join("\n"));
+for (const [i, row] of maps.entries()) {
+  const positions = i ? [[2, 0, 0]] : [[0, 0, 0], [60, 0, -5], [20, 20, 1]];
+  const entities = positions.map((position, n) => ({
+    name: n === 1 ? "artXextra" : "art_globe",
+    position, archetype: n === 1 ? 0xdeadbeef : 0x1234abcd,
+    model_id: "levels.rpf@70", guid: i + "-" + n,
+  }));
+  await writeFile(join(mapExport, row.id.split("@")[1] + ".json"), JSON.stringify({ ...row, entities }));
+}
+// One placed copy of the interior, turned 90 degrees about Z, so local (2, 0, 0) lands at world (100, 2, 0).
+const quarterTurn = [0, 0, Math.SQRT1_2, Math.SQRT1_2];
+// The second instance's parent map holds only the instance, so SixNG exports no entity file for it.
+// The third names an interior whose entities were not exported and cannot be placed.
+await writeFile(join(mapExport, "interiors.jsonl"), [
+  { map: maps[0].id, instance: 7, interior_file: maps[1].id, archetype: "6c3e8826",
+    position: [100, 0, 0], rotation_world: quarterTurn, entities: [0], entity_set_entities: [] },
+  { map: "levels.rpf@99", instance: 0, interior_file: maps[1].id, archetype: "6c3e8826",
+    position: [300, 0, 0], rotation_world: [0, 0, 0, 1], entities: [], entity_set_entities: [0] },
+  { map: maps[0].id, instance: 9, interior_file: "levels.rpf@98", archetype: "00000001",
+    position: [500, 0, 0], rotation_world: [0, 0, 0, 1], entities: [], entity_set_entities: [] },
+].map(row => JSON.stringify(row)).join("\n"));
+const python = process.env.RAGE_RESEARCH_PYTHON ?? "python";
+const build = Bun.spawnSync([python, "src/placements.py", "--export", mapExport, "--archive", placementArchive, "--out", placementIndex]);
+if (build.exitCode !== 0) throw new Error(build.stderr.toString());
+const worldTextIndex = join(scratch, "world-text.sqlite");
+const worldTextStore = join(vi, "signs.ttpf");
+await writeFile(worldTextStore, "synthetic texture store");
+const worldTextRows = join(scratch, "world-text.jsonl");
+const plaqueWords = [{ text: "CITIZENS", confidence: 91, box: [10, 40, 90, 52] }];
+await writeFile(worldTextRows, [
+  { store: "signs.ttpf", catalogIndex: 3, textureHash: "0x00000000000000C3", width: 512, height: 256, mip: 1,
+    text: "DEDICATION CAPSTONE LAID BY THE CITIZENS", words: plaqueWords, confidence: 91 },
+  { store: "signs.ttpf", catalogIndex: 4, textureHash: "00000000000000c4", width: 256, height: 256, text: "Citizens Bank" },
+  { store: "signs.ttpf", catalogIndex: 5, textureHash: "00000000000000c5", width: 256, height: 256, text: "OPEN 24 HOURS" },
+].map(row => JSON.stringify(row)).join("\n"));
+const worldTextBuild = Bun.spawnSync([python, "src/world_text.py", "import", "--root", vi, "--out", worldTextIndex, worldTextRows]);
+if (worldTextBuild.exitCode !== 0) throw new Error(worldTextBuild.stderr.toString());
 await writeFile(config, JSON.stringify({ sources: [
-  { id: "vi", root: vi, game: "Synthetic VI", textureUsersIndex: "texture_users.jsonl.gz" },
-  { id: "v", root: v, game: "Synthetic V" },
+  { id: "vi", root: vi, game: "Synthetic VI", textureUsersIndex: "texture_users.jsonl.gz", placementsIndex: placementIndex, archiveIndexDirectory: scratch, worldTextIndex },
+  { id: "v", root: v, game: "Synthetic V", placementsIndex: placementIndex },
 ] }));
 
 const header = Buffer.alloc(64);
@@ -45,6 +92,26 @@ const frame = (data: Buffer) => {
   return Buffer.concat([stream, Buffer.alloc((16 - stream.length % 16) % 16)]);
 };
 await writeFile(join(vi, "sample.rpf"), Buffer.concat([header, frame(payload), frame(hidden)]));
+const indexedArchive = join(vi, "refs.rpf");
+const refEntry = Buffer.concat([Buffer.from("0000"), Buffer.from("f619e3dcd6399d27a204b3b5412b4e68", "hex")]);
+const storedChunk = Buffer.alloc(64 * 1024);
+refEntry.copy(storedChunk, 0, 6);
+const refParts = [refEntry.subarray(0, 6), storedChunk];
+const extra = Buffer.from("fff619e3dc", "hex");
+const refBuffers = [frame(refParts[0]), storedChunk, frame(extra)];
+const offsets = [64, 64 + refBuffers[0].length, 64 + refBuffers[0].length + refBuffers[1].length];
+await writeFile(indexedArchive, Buffer.concat([header, ...refBuffers]));
+const refStat = await stat(indexedArchive);
+const span = (data: Buffer, i: number) => [offsets[i], i === 1 ? data.length : deflateSync(data).length, data.length];
+const referenceCatalog = {
+  archive: "refs.rpf", path: indexedArchive, container: "rpf9", size: refStat.size,
+  mtime: Math.floor(refStat.mtimeMs / 1000), entries: [
+    { id: "refs.rpf@40", ext: "pso", streams: refParts.map(span) },
+    { id: "refs.rpf@60", ext: "pso", streams: [span(extra, 2)] },
+    { id: "refs.rpf@70", ext: "pso", streams: [[refStat.size, 8, 8]] },
+  ],
+};
+await writeFile(join(scratch, "refs.json"), JSON.stringify(referenceCatalog));
 await writeFile(join(vi, "ufo-notes.txt"), "xx UFO xx UFO");
 await writeFile(join(vi, "bad.rpf"), Buffer.from("wrong header"));
 await writeFile(join(v, "ufo-resource.bin"), payload);
@@ -65,10 +132,183 @@ async function data(name: string, args?: Record<string, unknown>) {
 }
 
 test("discovers sources, tools and the UFO prompt over stdio", async () => {
-  expect((await client.listTools()).tools).toHaveLength(9);
+  expect((await client.listTools()).tools).toHaveLength(12);
   expect((await data("list_sources")).sources.map((s: { id: string }) => s.id)).toEqual(["vi", "v"]);
   expect((await client.getPrompt({ name: "investigate_ufo" })).messages[0].role).toBe("user");
   expect((await data("find_files", { source: "vi", query: "ufo" })).files).toEqual(["ufo-notes.txt"]);
+});
+
+test("serves overlapping calls and drains the queue after a worker error", async () => {
+  const query = { source: "vi", query: "ufo" };
+  const calls = await Promise.all([
+    call("find_files", query),
+    call("find_files", { ...query, source: "missing" }),
+    call("list_sources"),
+    call("find_files", query),
+    call("find_files", { ...query, query: "sample" }),
+  ]);
+  expect(calls.map((result) => Boolean(result.isError))).toEqual([false, true, false, false, false]);
+  expect(calls[0].structuredContent).toMatchObject({ files: ["ufo-notes.txt"] });
+  expect(calls[3].structuredContent).toEqual(calls[0].structuredContent);
+  expect(calls[4].structuredContent).toMatchObject({ files: ["sample.rpf"] });
+});
+
+test("finds indexed hash references across streams and pins pagination to the source and query", async () => {
+  const query = { source: "vi", archive: "refs.rpf", hashes: ["0xDCE319F6", "b5b304a2279d39d6"], limit: 1 };
+  const first = await data("find_archive_refs", query);
+  expect(first.results[0]).toMatchObject({
+    entryId: "refs.rpf@40", streamOffsets: offsets.slice(0, 2),
+    matches: {
+      dce319f6: { decodedOffsets: [4], truncated: false },
+      b5b304a2279d39d6: { decodedOffsets: [8], truncated: false },
+    },
+  });
+  const second = await data("find_archive_refs", { ...query, after: first.nextAfter, snapshot: first.snapshot });
+  expect(second.results[0].matches.dce319f6.decodedOffsets).toEqual([1]);
+  const aligned = await data("find_archive_refs", { ...query, alignment: 4, limit: 10 });
+  expect(aligned.results.map((row: { entryId: string }) => row.entryId)).toEqual(["refs.rpf@40"]);
+  expect(aligned.coverage.failed).toEqual({ "invalid-stream-range": 1 });
+  expect(aligned.nextAfter).toBeNull();
+  expect((await call("find_archive_refs", { ...query, alignment: 4, after: first.nextAfter, snapshot: first.snapshot })).isError).toBe(true);
+  expect((await call("find_archive_refs", { ...query, source: "v" })).isError).toBe(true);
+  const later = new Date(refStat.mtimeMs + 120_000);
+  await utimes(indexedArchive, later, later);
+  try {
+    const stale = await call("find_archive_refs", query);
+    expect(stale.isError).toBe(true);
+    expect(JSON.stringify(stale.content)).toContain("Archive index does not match");
+  } finally {
+    await utimes(indexedArchive, refStat.atime, refStat.mtime);
+  }
+});
+
+test("runs the current tools from a fresh CLI process", () => {
+  const cli = [process.execPath, "src/cli.ts", "--config", config];
+  const listed = Bun.spawnSync([...cli, "tools"]);
+  expect(listed.exitCode).toBe(0);
+  expect(JSON.parse(listed.stdout.toString()).tools.map((tool: { name: string }) => tool.name))
+    .toContain("find_placements");
+
+  const found = Bun.spawnSync([...cli, "find_files", "-"], {
+    stdin: Buffer.from(JSON.stringify({ source: "vi", query: "ufo" })),
+  });
+  expect(found.exitCode).toBe(0);
+  expect(JSON.parse(found.stdout.toString()).files).toEqual(["ufo-notes.txt"]);
+
+  const rejected = Bun.spawnSync([...cli, "find_files", "{}"]);
+  expect(rejected.exitCode).toBe(1);
+  expect(rejected.stdout.toString()).toBe("");
+  expect(rejected.stderr.toString()).toContain("source");
+});
+
+test("resolves labels and reports missing indexes through MCP and the CLI", async () => {
+  const query = {
+    source: "vi", archive: "refs.rpf", labels: ["EXCONPHOTOOPLOCATION096", "exconphotooplocation096"],
+    hashes: ["684e2b41", "dce319f6"], alignment: 4,
+  };
+  const result = await data("find_archive_refs", query);
+  expect(result.labels).toEqual({ exconphotooplocation096: "684e2b41" });
+  expect(result.results[0].matches["684e2b41"].decodedOffsets).toEqual([16]);
+  const missingIndex = await call("find_archive_refs", { ...query, archive: "sample.rpf" });
+  expect(missingIndex.isError).toBe(true);
+  expect(JSON.stringify(missingIndex.content)).toContain("Expected sample.json in archiveIndexDirectory");
+  const noValues = await call("find_archive_refs", { source: "vi", archive: "refs.rpf" });
+  expect(noValues.isError).toBe(true);
+
+  const cli = [process.execPath, "src/cli.ts", "--config", config, "find_archive_refs", "-"];
+  const found = Bun.spawnSync(cli, { stdin: Buffer.from(JSON.stringify(query)) });
+  expect(found.exitCode).toBe(0);
+  expect(JSON.parse(found.stdout.toString())).toEqual(result);
+
+  const missingConfig = join(scratch, "missing-index-config.json");
+  await writeFile(missingConfig, JSON.stringify({
+    sources: [{ id: "vi", root: vi, game: "Synthetic VI", archiveIndexDirectory: "missing-index-dir" }],
+  }));
+  const stale = Bun.spawnSync(
+    [process.execPath, "src/cli.ts", "--config", missingConfig, "find_archive_refs", "-"],
+    { stdin: Buffer.from(JSON.stringify(query)) },
+  );
+  expect(stale.exitCode).toBe(1);
+  expect(stale.stderr.toString()).toContain("The configured archiveIndexDirectory is missing");
+});
+
+test("runs a CLI batch in one session and reports partial failures in input order", () => {
+  const batch = Bun.spawnSync([process.execPath, "src/cli.ts", "--config", config, "batch", "-"], {
+    stdin: Buffer.from(JSON.stringify([
+      { name: "find_files", arguments: { source: "vi", query: "ufo" } },
+      { name: "find_files", arguments: { source: "missing", query: "ufo" } },
+      { name: "list_sources" },
+    ])),
+  });
+  expect(batch.exitCode).toBe(1);
+  const results = JSON.parse(batch.stdout.toString());
+  expect(results).toHaveLength(3);
+  expect(results[0]).toMatchObject({ name: "find_files", result: { files: ["ufo-notes.txt"] } });
+  expect(results[1]).toMatchObject({ name: "find_files", error: expect.stringContaining("missing") });
+  expect(results[2].result.sources).toHaveLength(2);
+});
+
+test("searches OCR world text, pages results and refuses changed stores or unconfigured sources", async () => {
+  const query = { source: "vi", terms: ["citizens"], limit: 1 };
+  const first = await data("search_world_text", query);
+  expect(first.coverage).toMatchObject({ stores: 1, storesComplete: 1 });
+  expect(first.results[0]).toMatchObject({
+    path: "signs.ttpf", textureHash: "00000000000000c3", catalogIndex: 3, ocrMip: 1, ocrMode: "imported",
+    matchedWords: plaqueWords, meanConfidence: 91,
+  });
+  expect(first.results[0].snippet).toContain("CITIZENS");
+  const second = await data("search_world_text", { ...query, after: first.nextAfter });
+  expect(second.results.map((row: { catalogIndex: number }) => row.catalogIndex)).toEqual([4]);
+  expect(second.nextAfter).toBeNull();
+  const either = await data("search_world_text", { source: "vi", terms: ["24 hours", "capstone"] });
+  expect(either.results.map((row: { catalogIndex: number }) => row.catalogIndex)).toEqual([3, 5]);
+  expect((await data("search_world_text", { source: "vi", terms: ["c_t"] })).results).toEqual([]);
+  expect(JSON.stringify((await call("search_world_text", { source: "v", terms: ["citizens"] })).content))
+    .toContain("No worldTextIndex configured");
+  const original = await stat(worldTextStore);
+  const later = new Date(original.mtimeMs + 120_000);
+  await utimes(worldTextStore, later, later);
+  try {
+    const stale = await call("search_world_text", query);
+    expect(stale.isError).toBe(true);
+    expect(JSON.stringify(stale.content)).toContain("changed since it was indexed");
+  } finally {
+    await utimes(worldTextStore, original.atime, original.mtime);
+  }
+});
+
+test("finds placed models and places interior entities in the world through their instances", async () => {
+  const query = { source: "vi", name: "ART_", prefix: true, near: { x: 0, y: 0, radius: 70 }, limit: 1 };
+  const first = await data("find_placements", query);
+  expect(first.indexedEntities).toBe(4);
+  expect(first.results[0]).toMatchObject({ name: "art_globe", mapId: maps[0].id, modelId: "levels.rpf@70", position: [0, 0, 0] });
+  const second = await data("find_placements", { ...query, snapshot: first.snapshot, after: first.nextAfter });
+  expect(second.results[0].position).toEqual([20, 20, 1]);
+  expect(second.nextAfter).toBeNull();
+  expect((await call("find_placements", { ...query, after: first.nextAfter })).isError).toBe(true);
+  expect((await data("find_placements", { source: "vi", archetypeHash: "0xdeadbeef" })).results[0].name).toBe("artXextra");
+  expect((await data("find_placements", { source: "vi", mapId: maps[1].id })).results[0].space).toBe("interior");
+  const inside = await data("find_placements", { source: "vi", near: { x: 100, y: 2, radius: 1 } });
+  expect(inside.interiorPlacements).toBe(2);
+  expect(inside.interiorInstancesUnresolved).toBe(1);
+  const instanceOnly = await data("find_placements", { source: "vi", near: { x: 302, y: 0, radius: 1 } });
+  expect(instanceOnly.results[0]).toMatchObject({ name: "art_globe", worldPosition: [302, 0, 0],
+    interiorInstance: { mapId: "levels.rpf@99", instance: 0, entitySet: true } });
+  expect(inside.results).toHaveLength(1);
+  expect(inside.results[0]).toMatchObject({ name: "art_globe", space: "interior", position: [2, 0, 0],
+    interiorInstance: { mapId: maps[0].id, instance: 7, archetype: "6c3e8826", entitySet: false } });
+  inside.results[0].worldPosition.forEach((value: number, i: number) => expect(value).toBeCloseTo([100, 2, 0][i], 5));
+  expect((await data("find_placements", { source: "vi", near: { x: 100, y: 2, radius: 1, interiors: false } })).results).toEqual([]);
+  const named = await data("find_placements", { source: "vi", name: "x", contains: true });
+  expect(named.results.map((row: { name: string }) => row.name)).toEqual(["artXextra"]);
+  expect((await call("find_placements", { source: "vi", name: "x", contains: true, prefix: true })).isError).toBe(true);
+  // A different source with the same named archive must not inherit the evidence.
+  await writeFile(join(v, "levels.rpf"), "synthetic placement source");
+  expect((await call("find_placements", { source: "v", name: "art_globe" })).isError).toBe(true);
+  await writeFile(placementArchive, "updated synthetic placement source");
+  const stale = await call("find_placements", query);
+  expect(stale.isError).toBe(true);
+  expect(JSON.stringify(stale.content)).toContain("Source archive changed");
 });
 
 test("ranks materials, returns exact sibling hashes and pages model evidence", async () => {
