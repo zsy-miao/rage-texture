@@ -71,9 +71,9 @@ fn main() -> std::io::Result<()> {
 ```
 
 The zero in `Store::open` disables the decoded cache. Higher-level APIs include
-`texture_mip`, `texture_dds_mips`, `texture_png` and batched reads. The API may
-change during development. [Python setup](bindings/python/README.md) is separate
-from the Rust build.
+`texture_mip`, `texture_dds_mips`, `texture_rgba` (decoded RGBA8 pixels),
+`texture_png` and batched reads. The API may change during development.
+[Python setup](bindings/python/README.md) is separate from the Rust build.
 
 ## What we've checked
 

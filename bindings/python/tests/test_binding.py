@@ -8,6 +8,7 @@ import struct
 import tempfile
 import time
 import unittest
+import zlib
 from pathlib import Path
 
 from rage_texture import (
@@ -24,6 +25,37 @@ from rage_texture import (
 
 def u32_at(data: bytes, at: int) -> int:
     return struct.unpack_from("<I", data, at)[0]
+
+
+def png_pixels(png: bytes, width: int, height: int) -> bytes:
+    """Decode an 8-bit RGBA PNG with the standard library (all five row filters)."""
+    at, idat = 8, b""
+    while at < len(png):
+        length, kind = struct.unpack_from(">I4s", png, at)
+        if kind == b"IDAT":
+            idat += png[at + 8 : at + 8 + length]
+        at += 12 + length
+    raw, stride, rows, prior = zlib.decompress(idat), width * 4, [], bytes(width * 4)
+    for y in range(height):
+        kind = raw[y * (stride + 1)]
+        line = bytearray(raw[y * (stride + 1) + 1 : (y + 1) * (stride + 1)])
+        for x in range(stride):
+            left = line[x - 4] if x >= 4 else 0
+            up, corner = prior[x], prior[x - 4] if x >= 4 else 0
+            if kind == 1:
+                line[x] = (line[x] + left) & 255
+            elif kind == 2:
+                line[x] = (line[x] + up) & 255
+            elif kind == 3:
+                line[x] = (line[x] + (left + up) // 2) & 255
+            elif kind == 4:
+                p = left + up - corner
+                pa, pb, pc = abs(p - left), abs(p - up), abs(p - corner)
+                predictor = left if pa <= pb and pa <= pc else up if pb <= pc else corner
+                line[x] = (line[x] + predictor) & 255
+        rows.append(bytes(line))
+        prior = rows[-1]
+    return b"".join(rows)
 
 
 def make_texture_fixture(path: Path) -> None:
@@ -149,6 +181,17 @@ class BindingTests(unittest.TestCase):
             self.assertEqual(png.input_bytes, 4096)
             self.assertGreaterEqual(png.encode_seconds, 0.0)
             self.assertGreaterEqual(png.total_seconds, 0.0)
+
+            rgba = store.texture_rgba(texture)
+            self.assertEqual(len(rgba.data), 64 * 64 * 4)
+            self.assertEqual(rgba.input_bytes, 4096)
+            self.assertEqual(rgba.quality[0].kind, "lossless")
+            self.assertEqual(rgba.encode_seconds, 0.0)
+            with self.assertRaises(BoundsError):
+                store.texture_rgba(texture, mip=1)  # the fixture has one mip
+            # The PNG wraps exactly these pixels: inflate its IDAT and drop the
+            # per-row filter bytes (the encoder's default filter is adaptive).
+            self.assertEqual(png_pixels(png.data, 64, 64), rgba.data)
 
     def test_read_range_and_cache_zero_counts(self) -> None:
         with Store(self.path, cache_bytes=0) as store:

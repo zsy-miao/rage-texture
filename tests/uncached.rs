@@ -23,6 +23,7 @@
 use rage_texture::{
     DecodePolicy, Limits, Quality, Store, dds, layout,
     layout::{SurfaceKind, TextureShape},
+    preview,
 };
 use std::{
     fs,
@@ -414,4 +415,53 @@ fn uncached_multimip_shared_tail_span_and_fallback_match_per_mip_reference() {
             .iter()
             .all(|q| *q == Quality::LosslessContainer)
     );
+}
+
+#[test]
+fn uncached_rgba_matches_preview_decode_and_png_encodes_it() {
+    // Every mip of a 64x64 RGBA8 chain: `texture_rgba` returns exactly the
+    // preview decode of `texture_mip`, and `texture_png` is that buffer encoded.
+    const SIDE: u32 = 64;
+    const MIPS: u32 = 7;
+    let shape = TextureShape {
+        width: SIDE,
+        height: SIDE,
+        depth: 1,
+        mips: MIPS,
+        dxgi: DXGI_R8G8B8A8_UNORM,
+        dimension: 1,
+        mode: 2,
+        non_tail: 0,
+    };
+    let expected = layout::layout(&shape).expect("compact 4 KiB-tile mip chain");
+    let chunks = usize::try_from(expected.total_bytes / PAGE as u64).unwrap();
+    let a = (SIDE - 1) | ((SIDE - 1) << 14) | (MIPS << 28);
+    let b = (DXGI_R8G8B8A8_UNORM << 3) | (1u32 << 21) | (2u32 << 23);
+    let fixture = Fixture::new(&build_store(chunks, [a, b, 0, 0], 0x0123_4567_89ab_cdef));
+    let mut store = Store::open(fixture.path(), 0, DecodePolicy::LosslessOnly).unwrap();
+    let texture = store.textures().expect("catalog parses").remove(0);
+    for mip in 0..MIPS {
+        let side = (SIDE >> mip).max(1);
+        let (linear, mip_quality) = store.texture_mip(&texture, mip, 0).unwrap();
+        let (rgba, quality) = store.texture_rgba(&texture, mip, 0).unwrap();
+        assert_eq!(rgba.len(), (side * side) as usize * BYTES_PER_TEXEL);
+        assert_eq!(
+            rgba,
+            preview::rgba8(texture.dxgi, side, side, &linear).unwrap()
+        );
+        assert_eq!(quality, mip_quality);
+        let (png, _) = store.texture_png(&texture, mip, 0).unwrap();
+        assert_eq!(png, preview::encode_png(side, side, &rgba).unwrap());
+    }
+    assert!(
+        store.texture_rgba(&texture, MIPS, 0).is_err(),
+        "mip past the chain"
+    );
+    assert!(
+        preview::encode_png(2, 2, &[0; 15]).is_err(),
+        "short RGBA buffer"
+    );
+    let stats = store.stats();
+    assert_eq!(stats.cache_hits, 0);
+    assert_eq!(stats.cache_bytes, 0);
 }

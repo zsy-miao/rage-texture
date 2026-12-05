@@ -110,6 +110,12 @@ class Store:
         mip: int = 0,
         slice: int = 0,
     ) -> Export: ...
+    def texture_rgba(
+        self,
+        texture: Texture,
+        mip: int = 0,
+        slice: int = 0,
+    ) -> Export: ...
     def texture_png(
         self,
         texture: Texture,

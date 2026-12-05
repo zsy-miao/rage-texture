@@ -64,6 +64,7 @@ with Store(Path("pool.ttpf"), cache_bytes=0, allow_fitted=False) as store:
     print(dds.input_bytes, dds.total_seconds, dds.quality)
 
     mip = store.texture_mip(texture, mip=0, slice=0)
+    rgba = store.texture_rgba(texture, mip=0, slice=0)  # width * height * 4 bytes
     png = store.texture_png(texture, mip=0, slice=0)
     raw = store.read_range(0x1000, 0x1000)
     detailed = store.read_range_result(0x1000, 0x1000)
@@ -93,6 +94,13 @@ with Store(Path("pool.ttpf"), cache_bytes=0, allow_fitted=False) as store:
   timings. `texture_mip` and `read_range_result` put the single detached call's
   elapsed time in `read_decode_seconds`; `texture_png` puts its whole encoding
   call in `encode_seconds`. `total_seconds` is their sum.
+- `texture_rgba` returns the pixels `texture_png` would encode: tightly packed
+  RGBA8 rows of `max(1, width >> mip)` by `max(1, height >> mip)`. Use it for
+  pixel work such as OCR or hashing, for example
+  `Image.frombuffer("RGBA", size, export.data, "raw", "RGBA", 0, 1)` in Pillow.
+  It skips the PNG encode and decode. In a 204-record sample from one real
+  interior store it gave identical pixels at roughly a fifth of the time of
+  `texture_png` plus a Pillow decode. HDR is clamped as in the PNG preview.
 
 History-aware policies, dictionary/path configuration, snapshot replacement and
 leading DDS mip selection are documented in the parent [HISTORY.md](../../HISTORY.md).

@@ -380,14 +380,20 @@ pub(crate) fn half_float(bits: u16) -> f32 {
     }
 }
 pub fn png(dxgi: u32, width: u32, height: u32, linear: &[u8]) -> io::Result<Vec<u8>> {
-    let rgba = rgba8(dxgi, width, height, linear)?;
+    encode_png(width, height, &rgba8(dxgi, width, height, linear)?)
+}
+/// Encode tightly packed RGBA8 texels as a PNG.
+pub fn encode_png(width: u32, height: u32, rgba: &[u8]) -> io::Result<Vec<u8>> {
+    if rgba.len() as u64 != u64::from(width) * u64::from(height) * 4 {
+        return Err(invalid("RGBA8 length does not match the image size"));
+    }
     let mut result = Vec::new();
     {
         let mut encoder = png::Encoder::new(&mut result, width, height);
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
         let mut writer = encoder.write_header()?;
-        writer.write_image_data(&rgba)?;
+        writer.write_image_data(rgba)?;
     }
     Ok(result)
 }

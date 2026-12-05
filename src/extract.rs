@@ -247,6 +247,23 @@ impl Store {
             timings,
         })
     }
+    /// Decoded RGBA8 texels for one visible mip/slice, row-major with no padding
+    /// (`(width >> mip).max(1) * (height >> mip).max(1) * 4` bytes).
+    ///
+    /// This is the pixel data [`Self::texture_png`] encodes, without the PNG
+    /// encode. Callers that analyse pixels (OCR, hashing, GPU upload) should use
+    /// it instead of decoding a PNG again. HDR is clamped as in the PNG preview;
+    /// formats without a typed preview fail with `Unsupported`.
+    pub fn texture_rgba(
+        &mut self,
+        t: &Texture,
+        mip: u32,
+        slice: u32,
+    ) -> io::Result<(Vec<u8>, Vec<Quality>)> {
+        let (linear, q) = self.texture_mip(t, mip, slice)?;
+        let (width, height) = ((t.width >> mip).max(1), (t.height >> mip).max(1));
+        Ok((crate::preview::rgba8(t.dxgi, width, height, &linear)?, q))
+    }
     /// RGBA8 PNG preview. HDR is explicitly clamped; use DDS for original precision.
     pub fn texture_png(
         &mut self,
@@ -254,15 +271,8 @@ impl Store {
         mip: u32,
         slice: u32,
     ) -> io::Result<(Vec<u8>, Vec<Quality>)> {
-        let (linear, q) = self.texture_mip(t, mip, slice)?;
-        Ok((
-            crate::preview::png(
-                t.dxgi,
-                (t.width >> mip).max(1),
-                (t.height >> mip).max(1),
-                &linear,
-            )?,
-            q,
-        ))
+        let (rgba, q) = self.texture_rgba(t, mip, slice)?;
+        let (width, height) = ((t.width >> mip).max(1), (t.height >> mip).max(1));
+        Ok((crate::preview::encode_png(width, height, &rgba)?, q))
     }
 }

@@ -555,6 +555,38 @@ impl PyStore {
         ))
     }
 
+    /// Decoded RGBA8 texels, row-major and tightly packed. Same pixels as
+    /// `texture_png` without the PNG encode, for callers that analyse pixels.
+    #[pyo3(signature = (texture, mip=0, slice=0))]
+    fn texture_rgba(
+        &self,
+        py: Python<'_>,
+        texture: PyRef<'_, PyTexture>,
+        mip: u32,
+        slice: u32,
+    ) -> PyResult<PyExport> {
+        let texture = texture.inner.clone();
+        let (data, quality, input_bytes, elapsed) = run(py, &self.inner, move |store| {
+            let layout = store.texture_layout(&texture)?;
+            let input_bytes = layout.mip(mip)?.region;
+            let started = Instant::now();
+            let (data, quality) = store.texture_rgba(&texture, mip, slice)?;
+            let elapsed = started.elapsed().as_secs_f64();
+            Ok((data, quality, input_bytes, elapsed))
+        })?;
+        Ok(PyExport::from_parts(
+            py,
+            data,
+            quality,
+            input_bytes,
+            ExtractionTimings {
+                read_decode_seconds: elapsed,
+                ..ExtractionTimings::default()
+            },
+            0.0,
+        ))
+    }
+
     #[pyo3(signature = (texture, mip=0, slice=0))]
     fn texture_png(
         &self,
